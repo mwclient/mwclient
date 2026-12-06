@@ -526,6 +526,231 @@ class TestClient(TestCase):
         with pytest.raises(ValueError):
             site = mwclient.Site('test.wikipedia.org', reqs=args, connection_options=args)
 
+class TestMaxLag(TestCase):
+
+    def lagResponse(self, headers=True):
+        # The response of api.php when the lag of the wiki exceeds maxlag
+        body = json.dumps({
+            'error': {
+                'code': 'maxlag',
+                'info': 'Waiting for 10.64.16.7: 6 seconds lagged.',
+                'host': '10.64.16.7',
+                'lag': 6,
+                'type': 'db',
+            }
+        })
+        return (
+            200,
+            {'x-database-lag': '6', 'retry-after': '7'} if headers else {},
+            body,
+        )
+
+    def lagThenReturn(self, body, headers=True, method='GET'):
+        # Answer the first request with a lag error, later requests with `body`
+        def request_callback(request):
+            if len(responses.calls) == 0:
+                return self.lagResponse(headers)
+            return (200, {}, body)
+
+        self.httpShouldReturn(callback=request_callback, method=method)
+
+    @responses.activate
+    def test_api_sends_maxlag(self):
+        # api.php calls should send the default maxlag
+        site = self.stdSetup()
+
+        self.httpShouldReturn(json.dumps({'query': {}}))
+        site.get('query')
+        self.httpShouldReturn(json.dumps({'query': {}}), method='POST')
+        site.post('query')
+
+        assert 'maxlag=3' in responses.calls[0].request.url  # type: ignore
+        assert 'maxlag=3' in responses.calls[1].request.body  # type: ignore
+
+    @responses.activate
+    def test_site_init_sends_maxlag(self):
+        self.httpShouldReturn(self.metaResponseAsJson())
+        mwclient.Site('test.wikipedia.org', max_lag=7)
+
+        assert 'maxlag=7' in responses.calls[0].request.url  # type: ignore
+
+    @responses.activate
+    def test_maxlag_per_call(self):
+        # A maxlag argument of a call should win over the Site setting
+        site = self.stdSetup()
+
+        self.httpShouldReturn(json.dumps({'query': {}}))
+        site.get('query', maxlag=10)
+
+        assert 'maxlag=10' in responses.calls[0].request.url  # type: ignore
+        assert 'maxlag=3' not in responses.calls[0].request.url  # type: ignore
+
+    @responses.activate
+    def test_maxlag_disabled(self):
+        # With max_lag=None, no call should send maxlag
+        self.httpShouldReturn(self.metaResponseAsJson())
+        site = mwclient.Site('test.wikipedia.org', max_lag=None)
+
+        self.httpShouldReturn('Some data', script='index')
+        site.raw_index(action='purge', title='Main Page', http_method='GET')
+
+        assert len(responses.calls) == 2
+        for call in responses.calls:
+            assert 'maxlag' not in call.request.url  # type: ignore
+
+    @responses.activate
+    def test_index_sends_maxlag(self):
+        site = self.stdSetup()
+
+        self.httpShouldReturn('Some data', script='index')
+        site.raw_index(action='purge', title='Main Page', http_method='GET')
+
+        assert 'maxlag=3' in responses.calls[0].request.url  # type: ignore
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_api_retries_lag(self, timesleep):
+        # A lagged response should be retried after the time the wiki asks for
+        site = self.stdSetup()
+        self.lagThenReturn(json.dumps({'query': {'result': 'ok'}}))
+
+        info = site.get('query')
+
+        assert info['query']['result'] == 'ok'
+        assert len(responses.calls) == 2
+        timesleep.assert_called_once_with(7)
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_api_retries_lag_without_headers(self, timesleep):
+        # A maxlag error should be retried even if a proxy removed the headers
+        site = self.stdSetup()
+        self.lagThenReturn(json.dumps({'query': {'result': 'ok'}}), headers=False)
+
+        info = site.get('query')
+
+        assert info['query']['result'] == 'ok'
+        assert len(responses.calls) == 2
+        timesleep.assert_called_once_with(5)
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_api_lag_gives_up(self, timesleep):
+        # Lag that does not go away should end in MaximumRetriesExceeded
+        site = self.stdSetup()
+        self.httpShouldReturn(callback=lambda request: self.lagResponse(headers=False))
+
+        with pytest.raises(mwclient.errors.MaximumRetriesExceeded):
+            site.get('query')
+        assert timesleep.call_count == 25
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_lag_with_unusable_retry_after(self, timesleep):
+        # A missing or non-numeric Retry-After header should not break the retry
+        site = self.stdSetup()
+
+        for headers in (
+            {'x-database-lag': '6'},
+            {'x-database-lag': '6', 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT'},
+        ):
+            responses.reset()
+            timesleep.reset_mock()
+
+            def request_callback(request, headers=headers):
+                if len(responses.calls) == 0:
+                    return (200, headers, '')
+                return (200, {}, json.dumps({'query': {'result': 'ok'}}))
+
+            self.httpShouldReturn(callback=request_callback)
+            info = site.raw_api('query', 'GET')
+
+            assert info['query']['result'] == 'ok'
+            timesleep.assert_called_once_with(5)
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_get_token_retries_lag_without_headers(self, timesleep):
+        site = self.stdSetup()
+        self.lagThenReturn(
+            json.dumps({'query': {'tokens': {'csrftoken': 'sometoken'}}}),
+            headers=False
+        )
+
+        assert site.get_token('edit') == 'sometoken'
+        assert len(responses.calls) == 2
+        timesleep.assert_called_once_with(5)
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_ask_retries_lag_without_headers(self, timesleep):
+        site = self.stdSetup()
+        self.lagThenReturn(
+            json.dumps({'query': {'results': {'Page': {'fulltext': 'Page'}}}}),
+            headers=False
+        )
+
+        answers = list(site.ask('[[Category:Test]]'))
+
+        assert answers == [{'fulltext': 'Page'}]
+        assert len(responses.calls) == 2
+        timesleep.assert_called_once_with(5)
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_raw_call_resends_files_after_lag(self, timesleep):
+        # A retry should send the whole file again, not the rest of a file
+        # that the first attempt read to the end
+        site = self.stdSetup()
+        self.lagThenReturn('{}', method='POST')
+
+        site.raw_call('api', {'action': 'upload'},
+                      files={'file': ('fake-filename', BytesIO(b'file content'))})
+
+        assert len(responses.calls) == 2
+        for call in responses.calls:
+            assert b'file content' in call.request.body  # type: ignore
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_raw_call_accepts_files_that_cannot_rewind(self, timesleep):
+        # Files as a list of tuples, as bytes, or in a stream that cannot seek
+        # should still be sent
+        class Stream(BytesIO):
+            def seek(self, *args):
+                raise OSError('cannot seek')
+
+        site = self.stdSetup()
+        self.httpShouldReturn('{}', method='POST')
+
+        for files in (
+            [('file', ('fake-filename', BytesIO(b'file content')))],
+            {'file': ('fake-filename', b'file content')},
+            {'file': Stream(b'file content')},
+        ):
+            site.raw_call('api', {'action': 'upload'}, files=files)
+
+        assert len(responses.calls) == 3
+        for call in responses.calls:
+            assert b'file content' in call.request.body  # type: ignore
+
+    @mock.patch('time.sleep')
+    @responses.activate
+    def test_raw_call_resends_files_from_start_position(self, timesleep):
+        # A retry should rewind to the position the file had before the call
+        site = self.stdSetup()
+        self.lagThenReturn('{}', method='POST')
+        file = BytesIO(b'skipped content')
+        file.seek(8)
+
+        site.raw_call('api', {'action': 'upload'}, files={'chunk': file})
+
+        assert len(responses.calls) == 2
+        for call in responses.calls:
+            assert b'content' in call.request.body  # type: ignore
+            assert b'skipped' not in call.request.body  # type: ignore
+
+
 class TestLogin(TestCase):
 
     @mock.patch('mwclient.client.Site.site_init')
@@ -947,6 +1172,84 @@ class TestClientUploadArgs(TestCase):
 
         with pytest.raises(mwclient.errors.FileExists):
             self.site.upload(file=BytesIO(b'test'), filename='Test.jpg', ignore=False)
+
+    def test_upload_sends_maxlag(self):
+        self.configure()
+
+        self.site.upload(file=BytesIO(b'test'), filename='Test.jpg', ignore=True)
+
+        args, kwargs = self.raw_call.call_args
+        assert args[1].get('maxlag') == '3'
+
+    def test_upload_without_maxlag(self):
+        self.configure()
+        self.site.max_lag = None
+
+        self.site.upload(file=BytesIO(b'test'), filename='Test.jpg', ignore=True)
+
+        args, kwargs = self.raw_call.call_args
+        assert 'maxlag' not in args[1]
+
+    def answerUploadsWith(self, file_key, replies):
+        # Make raw_call answer the requests that have a file with `replies`, in
+        # sequence, and record the file content that each of them sent. The other
+        # requests get the responses that configure() prepared.
+        other_replies = list(self.raw_call.side_effect)
+        sent = []
+
+        def raw_call(script, data, files=None, **kwargs):
+            if files is None:
+                return other_replies.pop(0)
+            assert data.get('maxlag') == '3'
+            fileobj = files[file_key]
+            if isinstance(fileobj, tuple):
+                fileobj = fileobj[1]
+            # read the file to the end, like a real request does
+            sent.append(fileobj.read())
+            return replies.pop(0)
+
+        self.raw_call.side_effect = raw_call
+        return sent
+
+    @mock.patch('time.sleep')
+    def test_upload_resends_file_after_lag(self, timesleep):
+        # When the upload is retried because of a maxlag error, the whole file
+        # should be sent again
+        self.configure()
+        sent = self.answerUploadsWith('file', [
+            json.dumps({'error': {'code': 'maxlag', 'info': 'lagged'}}),
+            json.dumps({'upload': {'result': 'Success'}}),
+        ])
+
+        self.site.upload(file=BytesIO(b'test'), filename='Test.jpg', ignore=True)
+
+        assert sent == [b'test', b'test']
+        timesleep.assert_called_once_with(5)
+
+    @mock.patch('time.sleep')
+    def test_chunk_upload_resends_chunk_after_lag(self, timesleep):
+        # When a chunk is retried because of a maxlag error, the whole chunk
+        # should be sent again
+        self.configure()
+        self.site.chunk_size = 4
+        page, token, success = self.raw_call.side_effect
+        # chunk_upload() gets the page a second time
+        self.raw_call.side_effect = [page, page, token, success]
+        sent = self.answerUploadsWith('chunk', [
+            json.dumps({'upload': {'result': 'Continue', 'offset': 4,
+                                   'filekey': 'abc'}}),
+            json.dumps({'error': {'code': 'maxlag', 'info': 'lagged'}}),
+            json.dumps({'upload': {'result': 'Success', 'filekey': 'abc'}}),
+        ])
+
+        self.site.upload(file=BytesIO(b'testdata'), filename='Test.jpg', ignore=True)
+
+        assert sent == [b'test', b'data', b'data']
+        timesleep.assert_called_once_with(5)
+        # the request that publishes the stashed file
+        args, kwargs = self.raw_call.call_args
+        assert args[1].get('filekey') == 'abc'
+        assert args[1].get('maxlag') == '3'
 
 
 class TestClientGetTokens(TestCase):

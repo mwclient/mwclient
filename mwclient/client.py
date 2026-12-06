@@ -21,6 +21,11 @@ log = logging.getLogger(__name__)
 
 USER_AGENT = f'mwclient/{__version__} (https://github.com/mwclient/mwclient)'
 
+# The number of seconds to wait before retrying a request that the wiki refused
+# because of database lag, when the wiki did not tell us how long to wait.
+# MediaWiki itself never sends a shorter `Retry-After` for this.
+MAXLAG_MIN_WAIT = 5
+
 
 class Site:
     """A MediaWiki site identified by its hostname.
@@ -49,7 +54,13 @@ class Site:
             follow the pattern `'{tool_name}/{tool_version} ({contact})'`. Check the
             `User-Agent policy <https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy>`_
             for more information.
-        max_lag: A `maxlag` parameter to be used in `index.php` calls. Consult the
+        max_lag: The `maxlag` parameter to send with `api.php` and `index.php` calls.
+            When the database replication lag of the wiki exceeds this number of
+            seconds, the wiki refuses the request, and mwclient waits and retries,
+            up to `max_retries` times. Set to `None` to send no `maxlag` parameter,
+            e.g. for interactive use. :meth:`raw_call` does not add the parameter.
+            MediaWiki 1.27 and later ignores `maxlag` on `index.php` calls.
+            Consult the
             `documentation <https://www.mediawiki.org/wiki/Manual:Maxlag_parameter>`_ for
             more information. Defaults to `3`.
         compress: Whether to request and accept gzip compressed API responses. Defaults to
@@ -99,7 +110,7 @@ class Site:
         max_retries: int = 25,
         wait_callback: Callable[['Sleeper', int, Optional[Any]], Any] = lambda *x: None,
         clients_useragent: Optional[str] = None,
-        max_lag: int = 3,
+        max_lag: Optional[int] = 3,
         compress: bool = True,
         force_login: bool = True,
         do_init: bool = True,
@@ -125,7 +136,7 @@ class Site:
         self.ext = ext
         self.credentials = None  # type: Optional[Tuple[str, str, Optional[str]]]
         self.compress = compress
-        self.max_lag = str(max_lag)
+        self.max_lag = None if max_lag is None else str(max_lag)
         self.force_login = force_login
         self.logged_in = False
         if reqs and connection_options:
@@ -469,6 +480,15 @@ class Site:
                     log.warning(warning['*'])
 
         if 'error' in info:
+            if info['error'].get('code') == 'maxlag':
+                # raw_call() retries a lagged response that has the X-Database-Lag
+                # header. We get here only if that header was missing, so there is
+                # no Retry-After value to use either.
+                log.warning('Database lag exceeds max lag (%s). Retrying in a moment.',
+                            info['error'].get('info'))
+                sleeper.sleep(MAXLAG_MIN_WAIT)
+                return False
+
             if info['error'].get('code') in {'internal_api_error_DBConnectionError',
                                              'internal_api_error_DBQueryError'}:
                 sleeper.sleep()
@@ -521,6 +541,14 @@ class Site:
         we'll wait and retry the configured number of times before giving up
         if `retry_on_error` is True.
 
+        If the response has an `X-Database-Lag` header (see the `max_lag` argument
+        of :class:`Site`), we'll always wait and retry the configured number of
+        times before giving up, whatever the value of `retry_on_error`. This method
+        does not add the `maxlag` parameter to `data`.
+
+        Before each retry, the seekable file objects in `files` are moved back to
+        the position they had when this method was called.
+
         `requests.exceptions.HTTPError` is still raised directly for
         HTTP responses with status codes in the 4XX range, and invalid
         HTTP responses.
@@ -561,6 +589,24 @@ class Site:
 
         url = f'{scheme}://{host}{self.path}{script}{self.ext}'
 
+        # A request reads its files to the end, so a retry must rewind them first,
+        # or it sends them empty.
+        rewind = []  # type: List[Tuple[Any, int]]
+        # requests also accepts a list of (name, value) tuples
+        anyfiles = cast(Any, files)
+        if isinstance(anyfiles, Mapping):
+            values = list(anyfiles.values())  # type: List[Any]
+        else:
+            values = [item[1] for item in anyfiles or ()]
+        for value in values:
+            fileobj = value[1] if isinstance(value, tuple) else value
+            try:
+                position = fileobj.tell()
+                fileobj.seek(position)
+            except (AttributeError, OSError, ValueError):
+                continue  # not a seekable file object, so we cannot rewind it
+            rewind.append((fileobj, position))
+
         while True:
             toraise = None  # type: Optional[Union[requests.RequestException, str]]
             wait_time = 0
@@ -575,9 +621,10 @@ class Site:
             try:
                 stream = self.connection.request(http_method, url, **args)
                 if stream.headers.get('x-database-lag'):
-                    wait_time = int(
-                        stream.headers.get('retry-after')  # type: ignore[arg-type]
-                    )
+                    try:
+                        wait_time = int(stream.headers.get('retry-after', ''))
+                    except ValueError:
+                        wait_time = MAXLAG_MIN_WAIT
                     log.warning('Database lag exceeds max lag. '
                                 'Waiting for %d seconds', wait_time)
                     # fall through to the sleep
@@ -620,6 +667,9 @@ class Site:
                 else:
                     raise
 
+            for fileobj, position in rewind:
+                fileobj.seek(position)
+
     def raw_api(
         self,
         action: str,
@@ -656,6 +706,8 @@ class Site:
         """
         kwargs['action'] = action
         kwargs['format'] = 'json'
+        if self.max_lag is not None:
+            kwargs.setdefault('maxlag', self.max_lag)
         data = self._query_string(*args, **kwargs)
         res = self.raw_call('api', data, retry_on_error=retry_on_error,
                             http_method=http_method)
@@ -698,7 +750,8 @@ class Site:
             requests.exceptions.Timeout: The API request timed out.
         """
         kwargs['action'] = action
-        kwargs['maxlag'] = self.max_lag
+        if self.max_lag is not None:
+            kwargs.setdefault('maxlag', self.max_lag)
         data = self._query_string(*args, **kwargs)
         return self.raw_call('index', data, http_method=http_method)
 
@@ -990,9 +1043,11 @@ class Site:
                 # We use raw_api() rather than api() because api() is adding "userinfo"
                 # to the query and this raises a readapideniederror if the wiki is read
                 # protected, and we're trying to fetch a login token.
-                info = self.raw_api('query', 'GET', meta='tokens', type=type)
-
-                self.handle_api_result(info)
+                sleeper = self.sleepers.make()
+                while True:
+                    info = self.raw_api('query', 'GET', meta='tokens', type=type)
+                    if self.handle_api_result(info, sleeper=sleeper):
+                        break
 
                 # Note that for read protected wikis, we don't know the version when
                 # fetching the login token. If it's < 1.27, the request below will
@@ -1120,6 +1175,8 @@ class Site:
             'text': text,
             'token': image.get_token('edit'),
         }
+        if self.max_lag is not None:
+            predata['maxlag'] = self.max_lag
         if stash:
             predata['stash'] = 'true'
         if ignore:
@@ -1154,6 +1211,8 @@ class Site:
 
         sleeper = self.sleepers.make()
         while True:
+            if file is not None:
+                file.seek(0)  # a previous attempt read the file to the end
             data = self.raw_call('api', postdata, files)
             info = json.loads(data)
             if not info:
@@ -1207,8 +1266,10 @@ class Site:
             'offset': 0,
             'filename': filename,
             'filesize': content_size,
-            'token': image.get_token('edit'),
-        }
+        }  # type: Dict[str, Any]
+        if self.max_lag is not None:
+            params['maxlag'] = self.max_lag
+        params['token'] = image.get_token('edit')
         if ignorewarnings:
             params['ignorewarnings'] = 'true'
 
@@ -1216,6 +1277,7 @@ class Site:
         offset = 0
         for chunk in read_in_chunks(file, self.chunk_size):
             while True:
+                chunk.seek(0)  # a previous attempt read the chunk to the end
                 data = self.raw_call('api', params, files={'chunk': chunk})
                 info = json.loads(data)
                 if self.handle_api_result(info, kwargs=params, sleeper=sleeper):
@@ -2029,9 +2091,13 @@ class Site:
 
         offset = 0  # type: Optional[int]
         while offset is not None:
-            results = self.raw_api('ask', query=f'{query}|offset={offset}',
-                                   http_method='GET', **kwargs)
-            self.handle_api_result(results)  # raises APIError on error
+            sleeper = self.sleepers.make()
+            while True:
+                results = self.raw_api('ask', query=f'{query}|offset={offset}',
+                                       http_method='GET', **kwargs)
+                # raises APIError on error
+                if self.handle_api_result(results, sleeper=sleeper):
+                    break
             offset = cast(Optional[int], results.get('query-continue-offset'))
             answers = results['query'].get('results', [])
 

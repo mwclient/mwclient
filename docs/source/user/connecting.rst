@@ -71,6 +71,37 @@ the ``custom_headers`` argument instead of ``clients_useragent``.
 
 .. _Wikimedia User-Agent policy: https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy
 
+Database lag
+------------
+
+mwclient sends the `maxlag parameter`_ with its requests to ``api.php`` and
+``index.php``. MediaWiki 1.27 and later uses it only for ``api.php`` requests.
+When the database replication lag of the wiki is more than
+this number of seconds, the wiki refuses the request. mwclient then waits
+and sends the request again. It waits at least for the time that the wiki
+asks for, and longer after each retry (``retry_timeout`` seconds more each
+time). After ``max_retries`` retries, mwclient raises
+:class:`~mwclient.errors.MaximumRetriesExceeded`. This also applies to the
+requests that :class:`~mwclient.client.Site` makes when you create it.
+
+The default is 3 seconds. The MediaWiki manual recommends 5 seconds for
+Wikimedia wikis. Use the ``max_lag`` argument to change it:
+
+    >>> site = Site('test.wikipedia.org', max_lag=5)
+
+You can also set ``maxlag`` for one API call:
+
+    >>> site.get('query', meta='siteinfo', maxlag=10)
+
+The `API etiquette`_ of MediaWiki asks you to use ``maxlag`` for all tasks
+where a user does not wait for the result. For interactive tasks, you can
+set ``max_lag=None`` to send no ``maxlag`` parameter:
+
+    >>> site = Site('test.wikipedia.org', max_lag=None)
+
+.. _maxlag parameter: https://www.mediawiki.org/wiki/Manual:Maxlag_parameter
+.. _API etiquette: https://www.mediawiki.org/wiki/API:Etiquette
+
 .. _errors:
 
 Using a proxy
