@@ -1368,6 +1368,7 @@ class Site:
         kwargs = listing.List.get_page_listing_args('ap', generator, with_content, {
             'from': start,
             'to': end,
+            'prefix': prefix,
             'minsize': minsize,
             'maxsize': maxsize,
             'prtype': prtype,
@@ -1410,6 +1411,7 @@ class Site:
         kwargs = listing.List.get_page_listing_args('ai', generator, with_content, {
             'from': start,
             'to': end,
+            'prefix': prefix,
             'minsize': minsize,
             'maxsize': maxsize,
             'dir': dir,
