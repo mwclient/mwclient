@@ -739,6 +739,16 @@ class TestClientApiMethods(TestCase):
         assert revisions[0]['timestamp'] == time.strptime('2015-11-08T21:52:46Z', '%Y-%m-%dT%H:%M:%SZ')
         assert revisions[1]['revid'] == 689816909
 
+    def test_page_and_image_prefix_filters(self):
+        self.api.return_value = {'query': {}}
+        for method, module in ((self.site.allpages, 'ap'), (self.site.allimages, 'ai')):
+            for generator in (False, True):
+                with self.subTest(module=module, generator=generator):
+                    list(method(prefix='Atlas', generator=generator))
+                    args, _ = self.api.call_args
+                    key = ('g' if generator else '') + module + 'prefix'
+                    assert (key, 'Atlas') in args
+
     def test_allpages_with_content(self):
         self.api.return_value = {
             "query": {
