@@ -60,3 +60,8 @@ Uploading a file
 
     >>> site.upload(open('file.jpg'), 'destination.jpg', 'Image description')
 
+If an upload raises :class:`~mwclient.errors.FileExists`, the exception's
+``response`` attribute contains the upload result from MediaWiki. Inspect
+``response['warnings']`` before deciding whether to retry: a filename
+collision can occur alongside other warnings. If MediaWiki returned a
+``filekey``, it is available in the same result.
