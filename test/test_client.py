@@ -923,6 +923,12 @@ class TestClientUploadArgs(TestCase):
 
     def test_upload_file_exists(self):
         self.configure()
+        upload_result = {
+            'result': 'Warning',
+            'warnings': {'duplicate': ['Test.jpg'], 'exists': 'Test.jpg'},
+            'filekey': '1apyzwruya84.da2cdk.1.jpg',
+            'sessionkey': '1apyzwruya84.da2cdk.1.jpg',
+        }
         self.raw_call.side_effect = [
             self.makePageResponse(title='File:Test.jpg', imagerepository='local',
                                   imageinfo=[{
@@ -936,17 +942,15 @@ class TestClientUploadArgs(TestCase):
                                       "width": 2160
                                   }]),
             json.dumps({'query': {'tokens': {'csrftoken': self.vars['token']}}}),
-            json.dumps({
-                'upload': {'result': 'Warning',
-                           'warnings': {'duplicate': ['Test.jpg'],
-                                        'exists': 'Test.jpg'},
-                           'filekey': '1apyzwruya84.da2cdk.1.jpg',
-                           'sessionkey': '1apyzwruya84.da2cdk.1.jpg'}
-            })
+            json.dumps({'upload': upload_result})
         ]
 
-        with pytest.raises(mwclient.errors.FileExists):
+        with pytest.raises(mwclient.errors.FileExists) as exc:
             self.site.upload(file=BytesIO(b'test'), filename='Test.jpg', ignore=False)
+
+        assert exc.value.file_name == 'Test.jpg'
+        assert exc.value.args == ('Test.jpg',)
+        assert exc.value.response == upload_result
 
 
 class TestClientGetTokens(TestCase):

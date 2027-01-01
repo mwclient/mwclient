@@ -1,4 +1,4 @@
-from typing import Any, TYPE_CHECKING, Optional, cast
+from typing import Any, Dict, TYPE_CHECKING, Optional, cast
 
 if TYPE_CHECKING:
     import mwclient.page
@@ -88,10 +88,15 @@ class FileExists(EditError):
 
     Attributes:
         file_name (str): The name of the file that already exists.
+        response: The API upload result, including any warnings and file key,
+            if supplied by the caller.
     """
 
-    def __init__(self, file_name: str) -> None:
+    def __init__(
+        self, file_name: str, *, response: Optional[Dict[str, Any]] = None
+    ) -> None:
         self.file_name = file_name
+        self.response = response
 
     def __str__(self) -> str:
         return (

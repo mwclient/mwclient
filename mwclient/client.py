@@ -1167,7 +1167,7 @@ class Site:
                 # The user must explicitly set ignore=True (ignorewarnings=True) to
                 # overwrite an existing file.
                 if ignore is False and 'exists' in response.get('warnings', {}):
-                    raise errors.FileExists(filename)
+                    raise errors.FileExists(filename, response=response)
                 break
 
         if file is not None:
